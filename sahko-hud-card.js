@@ -2,7 +2,7 @@
  * type: custom:sahko-hud-card
  * Options: fuse (pääsulake A, oletus 25), car (Tessie-auton entity-etuliite, oletus navetta_patsy)
  */
-const SAHKO_HUD_VERSION = '1.1.0';
+const SAHKO_HUD_VERSION = '1.2.0';
 
 function sahkoHudRender(states, cfg) {
   const S = (e) => states[e] || { state: 'unavailable', attributes: {} };
@@ -31,6 +31,7 @@ function sahkoHudRender(states, cfg) {
   const mavg = mcost / month * 100;
   const peaks = [0, 1, 2].map(i => n('sensor.ams18c5_peaks' + i));
   const ch3 = S('sensor.ams18c5_pricescheapest3hr').state, ch1 = S('sensor.ams18c5_pricescheapest1hr').state;
+  const ch6 = S('sensor.ams18c5_pricescheapest6hr').state, ch6end = new Date(new Date(ch6).getTime() + 6 * 3600e3);
   const ch3end = new Date(new Date(ch3).getTime() + 3 * 3600e3).toISOString();
   // car
   const cst = S(CAR + 'lataa').state, soc = n(CAR + 'akun_varaustaso'), lim = n('number.' + (cfg.car || 'navetta_patsy') + '_latausraja');
@@ -39,19 +40,23 @@ function sahkoHudRender(states, cfg) {
   const CS = { charging: ['LATAA', GRN], starting: ['ALOITTAA', YEL], stopped: ['PYSÄYTETTY', YEL], complete: ['VALMIS', C], disconnected: ['EI KYTKETTY', TXT], no_power: ['EI VIRTAA', RED] };
   const [cTxt, cCol] = CS[cst] || ['EI TIETOA', TXT];
 
+  // Hintarajat ja pylväiden värit kuten Sähkö-taulussa: alle 10 vihreä, 10-20 keltainen, vähintään 20 punainen (c/kWh)
+  const PC = (v) => (v >= 20 ? '#c62828' : v >= 10 ? '#f9a825' : '#2e7d32');
   let lvl, lc;
   if (isNaN(price)) { lvl = 'EI DATAA'; lc = TXT; }
-  else if (price <= avg * 0.85 || price <= pmin + (avg - pmin) * 0.5) { lvl = 'EDULLINEN'; lc = GRN; }
-  else if (price >= avg * 1.2) { lvl = 'KALLIS'; lc = RED; }
-  else { lvl = 'NORMAALI'; lc = YEL; }
-  const diff = (price - avg) / avg * 100;
+  else if (price >= 20) { lvl = 'KALLIS'; lc = '#ef5350'; }
+  else if (price >= 10) { lvl = 'NORMAALI'; lc = '#f9a825'; }
+  else { lvl = 'EDULLINEN'; lc = '#66bb6a'; }
+  const diff = avg >= 1 ? (price - avg) / avg * 100 : NaN;
   const load = p / PMAX, pc = load < 0.5 ? C : load < 0.8 ? YEL : RED;
   const iC = (i) => i / FUSE < 0.6 ? C : i / FUSE < 0.85 ? YEL : RED;
 
   let msg = [];
-  if (lvl === 'KALLIS') msg.push(`Sähkö ${fi(diff, 0)} % yli päivän keskihinnan – siirrä lataus ja lämmitys halvimpaan jaksoon klo ${hm(ch3)}`);
+  const c3 = new Date(ch3), c3txt = isNaN(c3) ? '' : c3 <= new Date() ? 'halvin 3 h jakso on nyt' : `halvin 3 h jakso alkaa klo ${hm(ch3)}`;
+  if (lvl === 'EI DATAA') msg.push('Hintatieto puuttuu');
+  else if (lvl === 'KALLIS') msg.push(`Sähkö on kallista${c3txt ? ' – ' + c3txt : ''}`);
   else if (lvl === 'EDULLINEN') msg.push(cst === 'charging' ? 'Edullinen hetki – auto latautuu halvalla sähköllä' : 'Edullinen hetki – hyvä aika ladata autoa ja lämmittää');
-  else msg.push(`Hinta lähellä päivän keskitasoa · halvin 3 h jakso alkaa klo ${hm(ch3)}`);
+  else msg.push(`Hinta normaali${c3txt ? ' · ' + c3txt : ''}`);
   if (imax / FUSE > 0.85) msg.push(`VAROITUS: L${iw} ${fi(imax)} A / ${FUSE} A`);
   else msg.push(`Kuorma ${fi(load * 100, 0)} % · suurin vaihe L${iw} ${fi(imax)} A${cst === 'charging' ? ` · auto ${fi(cpw, 1)} kW` : ''}`);
 
@@ -104,7 +109,7 @@ function sahkoHudRender(states, cfg) {
   <rect x="${L}" y="222" width="190" height="36" fill="${lc}" fill-opacity=".15" stroke="${lc}"/>
   <text x="${L + 95}" y="248" fill="${lc}" font-size="21" text-anchor="middle" letter-spacing="3">${lvl}</text>
   <text x="${LE}" y="248" fill="${TXT}" font-size="20" text-anchor="end">${isNaN(diff) ? '' : (diff >= 0 ? '+' : '') + fi(diff, 0) + ' % vs. ka.'}</text>`;
-  [['Keskihinta tänään', fi(avg, 1) + ' c'], ['Min / Max', fi(pmin, 1) + ' / ' + fi(pmax, 1) + ' c'], ['Halvin 3 h jakso', hm(ch3) + '–' + hm(ch3end)], ['Halvin tunti', 'klo ' + hm(ch1)]]
+  [['Keskihinta tänään', fi(avg, 1) + ' c'], ['Min / Max', fi(pmin, 1) + ' / ' + fi(pmax, 1) + ' c'], ['Halvin 3 h jakso', hm(ch3) + '–' + hm(ch3end)], ['Halvin 6 h jakso', hm(ch6) + '–' + hm(ch6end)], ['Halvin tunti', 'klo ' + hm(ch1)]]
     .forEach(([k, v], i) => { const y = 310 + i * 44; o += `<text x="${L}" y="${y}" fill="${TXT}" font-size="22">${k}</text><text x="${LE}" y="${y}" fill="${WH}" font-size="22" text-anchor="end">${v}</text><line x1="${L}" y1="${y + 13}" x2="${LE}" y2="${y + 13}" stroke="${DIM}"/>`; });
   o += `<text x="${L}" y="530" fill="${TXT}" font-size="18" letter-spacing="2">KUUKAUDEN KESKIHINTA</text>
   <text x="${L}" y="590" fill="${WH}" font-size="50" font-weight="700">${fi(mavg, 1)}<tspan fill="${TXT}" font-size="22" font-weight="400" dx="10">c/kWh</tspan></text>
@@ -131,19 +136,27 @@ function sahkoHudRender(states, cfg) {
     <text x="${R + 50}" y="${y + 24}" fill="${TXT}" font-size="16">${fi(U[k], 0)} V · ${fi(i / FUSE * 100, 0)} % sulakkeesta</text>`;
   });
 
-  // ---------- bottom left: price chart
-  const raw = np.raw_today || [];
-  o += title(L, 800, 760, 'HINTA TÄNÄÄN 00–24  (c/kWh)');
+  // ---------- bottom left: price chart (tänään ja huomenna)
+  const raw = [...(np.raw_today || []), ...(np.raw_tomorrow || [])].filter(q => q.value != null);
+  o += title(L, 800, 760, 'HINTA TÄNÄÄN JA HUOMENNA  (c/kWh)');
   if (raw.length) {
-    const x0 = L + 40, w = 670, y0 = 1040, h = 190, mx = Math.max(...raw.map(q => q.value), 0.0001), bw = w / raw.length;
-    [0.5, 1].forEach(f => { const v = mx * 100 * f, y = y0 - h * f; o += `<line x1="${x0}" y1="${y}" x2="${x0 + w}" y2="${y}" stroke="${DIM}" stroke-dasharray="3 5"/><text x="${x0 - 8}" y="${y + 6}" fill="${TXT}" font-size="15" text-anchor="end">${fi(v, 0)}</text>`; });
-    o += `<line x1="${x0}" y1="${y0}" x2="${x0 + w}" y2="${y0}" stroke="${C}" opacity=".5"/>`;
-    raw.forEach((q, i) => {
-      const v = q.value * 100, bh = Math.max(1, q.value / mx * h), cur = new Date(q.start) <= now && now < new Date(q.end);
-      const col = v >= avg * 1.2 ? RED : v <= avg * 0.85 ? GRN : YEL;
-      o += `<rect x="${(x0 + i * bw).toFixed(1)}" y="${(y0 - bh).toFixed(1)}" width="${Math.max(bw - 1.5, 1).toFixed(1)}" height="${bh.toFixed(1)}" fill="${cur ? '#ffffff' : col}" opacity="${cur ? 1 : 0.6}"${cur ? ' filter="url(#hg)"' : ''}/>`;
+    const x0 = L + 40, w = 670, y0 = 1035, h = 175;
+    const d0 = new Date(now); d0.setHours(0, 0, 0, 0);
+    const d1 = new Date(d0); d1.setDate(d1.getDate() + 1);
+    const d2 = new Date(d0); d2.setDate(d2.getDate() + 2);
+    const X = (t) => x0 + w * (t - d0) / (d2 - d0);
+    const top = Math.max(1, ...raw.map(q => q.value * 100));
+    const st = [1, 2, 5, 10, 20, 50, 100, 200].find(k => top / k <= 4) || 500, mx = Math.ceil(top / st - 1e-9) * st;
+    for (let v = 0; v <= mx; v += st) { const y = y0 - h * v / mx; o += `<line x1="${x0}" y1="${y.toFixed(1)}" x2="${x0 + w}" y2="${y.toFixed(1)}" stroke="${v ? DIM : C}" opacity="${v ? 1 : 0.5}"/><text x="${x0 - 8}" y="${(y + 6).toFixed(1)}" fill="${TXT}" font-size="17" text-anchor="end">${v}</text>`; }
+    raw.forEach(q => {
+      const v = q.value * 100, a = X(new Date(q.start)), bw = X(new Date(q.end)) - a, bh = Math.max(0, v / mx * h);
+      if (bh > 0 && a >= x0 - 0.1 && a < x0 + w) o += `<rect x="${a.toFixed(1)}" y="${(y0 - bh).toFixed(1)}" width="${Math.max(bw - 0.8, 1).toFixed(1)}" height="${bh.toFixed(1)}" fill="${PC(v)}"/>`;
     });
-    [0, 6, 12, 18, 24].forEach(hh => o += `<text x="${x0 + w * hh / 24}" y="${y0 + 24}" fill="${TXT}" font-size="16" text-anchor="middle">${hh}</text>`);
+    [d0, d1].forEach((d, k) => [0, 6, 12, 18].forEach(hh => { const t = new Date(d); t.setHours(hh); o += `<text x="${X(t).toFixed(1)}" y="${y0 + 22}" fill="${hh ? TXT : WH}" font-size="16" text-anchor="${hh || k ? 'middle' : 'start'}">${hh ? hh : d.getDate() + '.' + (d.getMonth() + 1) + '.'}</text>`; }));
+    o += `<line x1="${X(d1).toFixed(1)}" y1="${y0 - h}" x2="${X(d1).toFixed(1)}" y2="${y0}" stroke="${TXT}" opacity=".45"/>`;
+    if (!(np.raw_tomorrow || []).length) o += `<text x="${(X(d1) + w / 4).toFixed(1)}" y="${y0 - h / 2}" fill="${TXT}" font-size="18" text-anchor="middle">Huominen puuttuu vielä</text>`;
+    const nx = X(now), lx = Math.min(Math.max(nx, x0 + 24), x0 + w - 24);
+    o += `<line x1="${nx.toFixed(1)}" y1="${y0 - h - 12}" x2="${nx.toFixed(1)}" y2="${y0}" stroke="${C}" stroke-width="2" stroke-dasharray="6 5"/><rect x="${(lx - 24).toFixed(1)}" y="${y0 - h - 34}" width="48" height="24" rx="3" fill="${C}"/><text x="${lx.toFixed(1)}" y="${y0 - h - 16}" fill="#02080d" font-size="17" font-weight="700" text-anchor="middle">Nyt</text>`;
   }
 
   // ---------- bottom right: car
