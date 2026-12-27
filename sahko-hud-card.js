@@ -2,7 +2,7 @@
  * type: custom:sahko-hud-card
  * Options: fuse (pääsulake A, oletus 25), car (Tessie-auton entity-etuliite, oletus navetta_patsy)
  */
-const SAHKO_HUD_VERSION = '1.0.0';
+const SAHKO_HUD_VERSION = '1.1.0';
 
 function sahkoHudRender(states, cfg) {
   const S = (e) => states[e] || { state: 'unavailable', attributes: {} };
@@ -204,7 +204,177 @@ class SahkoHudCard extends HTMLElement {
   static getStubConfig() { return { fuse: 25 }; }
 }
 
+/* Sähkökehät: tontin kulutus kohteittain sisäkkäisinä kehinä sekä vaihevirrat kohteittain
+ * type: custom:sahko-kehat-card
+ * Options: fuse (oletus 25), car (oletus navetta_patsy), view (nyt | tanaan | eilen), meters, waiting
+ * meters: lista { name, color, power: [3], energy: [3], current: [3], car: true jos auton syöttö kulkee mittarin läpi }
+ */
+const KEHAT_METERS = [
+  { name: 'Tupa', color: '#3d9bff', ...['power', 'energy', 'current'].reduce((o, k) => ({ ...o, [k]: [1, 2, 3].map(i => `sensor.tupa_mittari_vaihe${i}_${k}`) }), {}) },
+];
+const KEHAT_WAITING = ['Navetta', 'Kuivaaja', 'Paja'];
+const KEHAT_GRID = { power: 'sensor.ams18c5_p', energy: 'sensor.ams18c5_tpi', current: [1, 2, 3].map(i => 'sensor.ams18c5_i' + i) };
+const KEHAT_COL = { total: '#7f9fb3', car: '#ff8a3d', rest: '#00d6a3', extra: ['#ffc83d', '#c58cff', '#ff7fb5', '#9be15d'] };
+
+function kehatCfg(cfg) {
+  const car = cfg.car || 'navetta_patsy';
+  const meters = (cfg.meters || KEHAT_METERS).map((m, i) => ({ ...m, color: m.color || KEHAT_COL.extra[i % KEHAT_COL.extra.length] }));
+  return { fuse: cfg.fuse || 25, car, meters, waiting: cfg.waiting || KEHAT_WAITING, carEnergy: `sensor.${car}_lisatty_latausenergia` };
+}
+
+// Jakaa kokonaismäärän: mittarit, auto kotona ja loput. Auto lasketaan mukaan vain, jos se mahtuu siihen syöttöön, josta sen pitäisi tulla.
+function kehatSplit(total, meterVals, meters, carVal, home) {
+  const sum = meterVals.reduce((a, b) => a + b, 0);
+  const via = meters.findIndex(m => m.car);
+  const room = via >= 0 ? meterVals[via] : total - sum;
+  const car = carVal > 0 && room > 0 && (home || carVal <= room * 1.05 + 0.05) ? Math.min(carVal, room) : 0;
+  const vals = meterVals.map((v, i) => (i === via ? v - car : v));
+  return { total, vals, car, rest: Math.max(0, total - sum - (via >= 0 ? 0 : car)) };
+}
+
+function kehatNow(states, k) {
+  const num = (e, kilo) => { const s = states[e]; if (!s) return NaN; const v = parseFloat(s.state); return kilo && s.attributes.unit_of_measurement === 'W' ? v / 1000 : v; };
+  const sum3 = (a) => a.reduce((x, e) => x + num(e, true), 0);
+  const c = 'sensor.' + k.car + '_';
+  const v = num(c + 'laturin_jannite'), a = num(c + 'laturin_virta'), kw = num(c + 'laturin_teho');
+  // Pikalaturilla vaihtovirta on 0 A, joten muualla tehty pikalataus jää pois.
+  const ph = v > 0 && a > 0 ? Math.min(3, Math.max(1, Math.round(kw / (v * a / 1000)))) : 0;
+  const carKw = ph ? v * a * ph / 1000 : 0;
+  // Tessie päivittyy hitaammin kuin mittarit, joten hetkellisessä vertailussa sallitaan väljyyttä.
+  const mp = k.meters.map(m => sum3(m.power)), tot = num(KEHAT_GRID.power, true), via = k.meters.findIndex(m => m.car);
+  const loc = (states[`device_tracker.${k.car}_sijainti`] || {}).state;
+  const home = carKw > 0 && (!loc || loc === 'unknown' || loc === 'unavailable' || loc === 'home') && carKw <= (via >= 0 ? mp[via] : tot - mp.reduce((x, y) => x + y, 0)) * 1.25 + 0.5;
+  const power = kehatSplit(tot, mp, k.meters, home ? carKw : 0, home);
+  const carA = power.car > 0 && ph === 3 ? a : 0;
+  const phases = [0, 1, 2].map(i => kehatSplit(num(KEHAT_GRID.current[i]), k.meters.map(m => num(m.current[i])), k.meters, carA, home));
+  return { power, phases };
+}
+
+function kehatSumStats(stats, k) {
+  const by = (id) => { const o = {}; (stats[id] || []).forEach(r => { o[+new Date(r.start)] = r.change || 0; }); return o; };
+  const grid = by(KEHAT_GRID.energy), car = by(k.carEnergy), ms = k.meters.map(m => m.energy.map(by));
+  const out = { total: 0, vals: k.meters.map(() => 0), car: 0, rest: 0, rows: 0 };
+  Object.keys(grid).forEach(t => {
+    const s = kehatSplit(grid[t], ms.map(p => p.reduce((a, o) => a + (o[t] || 0), 0)), k.meters, car[t] || 0);
+    out.total += s.total; out.car += s.car; out.rest += s.rest; s.vals.forEach((v, i) => { out.vals[i] += v; }); out.rows++;
+  });
+  return out;
+}
+
+function kehatRender(k, view, data, phases, note) {
+  const esc = (s) => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+  const fi = (x, d = 1) => (Number.isFinite(x) ? x.toFixed(d).replace('.', ',') : '—');
+  const unit = view === 'nyt' ? 'kW' : 'kWh', dec = view === 'nyt' ? 2 : 1;
+  const parts = (d) => [...k.meters.map((m, i) => ({ name: m.name, color: m.color, v: d ? d.vals[i] : NaN })),
+    { name: 'Auto kotona', color: KEHAT_COL.car, v: d ? d.car : NaN }, { name: k.meters.length > 1 ? 'Muu kulutus' : 'Muut rakennukset', color: KEHAT_COL.rest, v: d ? d.rest : NaN }];
+  const total = data ? data.total : NaN, rows = [{ name: 'Koko tontti', color: KEHAT_COL.total, v: total }, ...parts(data)];
+  const step = Math.min(21, 78 / (rows.length - 1)), sw = step * 0.72;
+  const share = (v) => (total > 0 && Number.isFinite(v) ? Math.min(100, Math.max(0, v / total * 100)) : NaN);
+  let svg = '';
+  rows.forEach((r, i) => {
+    const rad = 136 - i * step, s = share(r.v);
+    svg += `<circle cx="150" cy="150" r="${rad.toFixed(1)}" stroke="#0f2c3d" stroke-width="${sw.toFixed(1)}"/>`;
+    if (s > 0) svg += `<circle cx="150" cy="150" r="${rad.toFixed(1)}" stroke="${r.color}" stroke-width="${sw.toFixed(1)}" pathLength="100" stroke-dasharray="${s.toFixed(2)} 100"/>`;
+  });
+  const tabs = [['nyt', 'Nyt'], ['tanaan', 'Tänään'], ['eilen', 'Eilen']].map(([v, t]) => `<button type="button" data-v="${v}" aria-pressed="${v === view}">${t}</button>`).join('');
+  const table = rows.map(r => `<tr><td><i style="background:${r.color}"></i>${esc(r.name)}</td><td>${fi(r.v, dec)} ${unit}</td><td>${fi(share(r.v), 0)} %</td></tr>`).join('');
+  const bars = phases.map((p, i) => {
+    const f = p.total / k.fuse, col = f < 0.6 ? '#2fd4ff' : f < 0.85 ? '#ffc83d' : '#ff5c84', max = Math.max(k.fuse, p.total || 0), ps = parts(p);
+    const seg = ps.filter(q => q.v > 0.05).map(q => `<b style="width:${(q.v / max * 100).toFixed(1)}%;background:${q.color}"></b>`).join('');
+    return `<div class="ph"><div class="pt"><span>L${i + 1}</span><span style="color:${col}">${fi(p.total)} A<small>${fi(f * 100, 0)} % / ${k.fuse} A</small></span></div><div class="bar">${seg}</div>
+      <div class="pl">${ps.map(q => `<span><i style="background:${q.color}"></i>${esc(q.name)} ${fi(q.v)} A</span>`).join('')}</div></div>`;
+  }).join('');
+  return `<div class="tabs" role="group" aria-label="Aikaväli">${tabs}</div><div class="grid"><section>
+    <div class="ring"><svg viewBox="0 0 300 300" aria-hidden="true"><g fill="none" transform="rotate(-90 150 150)">${svg}</g></svg><div class="mid"><strong>${fi(total, dec)}</strong><span>${unit}</span></div></div>
+    <table>${table}</table>${note ? `<p>${esc(note)}</p>` : ''}${k.waiting.length ? `<p>Odottaa mittaria: ${k.waiting.map(esc).join(', ')}</p>` : ''}</section>
+    <section><h3>Vaiheet nyt</h3>${bars}</section></div>`;
+}
+
+const KEHAT_CSS = `:host{display:block}ha-card{display:block;background:#02080d;border:none;box-shadow:none;color:#e6f7ff;padding:16px;container-type:inline-size;font-variant-numeric:tabular-nums}
+.tabs{display:flex;gap:8px;margin-bottom:16px}button{flex:1;min-height:44px;font:inherit;font-size:16px;color:#8fc9e8;background:none;border:1px solid #1b5674;border-radius:4px;cursor:pointer}
+button[aria-pressed=true]{color:#02080d;background:#2fd4ff;border-color:#2fd4ff;font-weight:600}button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.ring{position:relative;max-width:300px;margin:0 auto 14px}.ring svg{display:block;width:100%}.mid{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15}
+.mid strong{font-size:26px}.mid span{color:#8fc9e8;font-size:15px}table{width:100%;border-collapse:collapse;font-size:17px}td{padding:8px 0;border-top:1px solid #0f3b52}tr:first-child td{border-top:none}
+td+td{text-align:right;white-space:nowrap}td:last-child{color:#8fc9e8;width:58px}i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:8px}p{color:#8fc9e8;font-size:14px;margin:10px 0 0}
+h3{font-size:18px;font-weight:600;color:#2fd4ff;margin:24px 0 12px}.ph{margin-bottom:18px}.pt{display:flex;justify-content:space-between;font-size:20px;font-weight:600}.pt small{color:#8fc9e8;font-weight:400;font-size:14px;margin-left:10px}
+.bar{display:flex;gap:2px;height:18px;background:#0f2c3d;margin:6px 0;overflow:hidden}.bar b{display:block;flex:none}.pl{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:14px;color:#b9dff2}.pl i{width:9px;height:9px;margin-right:5px}
+@container (min-width:720px){.grid{display:grid;grid-template-columns:1fr 1fr;gap:40px}h3{margin-top:0}}`;
+
+class SahkoKehatCard extends HTMLElement {
+  setConfig(config) {
+    this._k = kehatCfg(config || {});
+    this._view = this._view || ({ nyt: 1, tanaan: 1, eilen: 1 }[(config || {}).view] ? config.view : 'nyt');
+    this._stats = {}; this._sig = null;
+    if (!this._root) {
+      this._root = this.attachShadow({ mode: 'open' });
+      this._root.innerHTML = `<style>${KEHAT_CSS}</style><ha-card><div id="c"></div></ha-card>`;
+      this._root.addEventListener('click', (ev) => {
+        const b = ev.target.closest('button[data-v]'); if (!b) return;
+        this._view = b.dataset.v; this._load(); this._render();
+        const nb = this._root.querySelector(`button[data-v="${this._view}"]`); if (nb) nb.focus();
+      });
+    }
+    if (this._hass) { this._load(); this._render(); }
+  }
+  set hass(hass) {
+    const first = !this._hass; this._hass = hass;
+    if (!this._k) return;
+    const k = this._k, c = `sensor.${k.car}_laturin_`;
+    const ids = [KEHAT_GRID.power, ...KEHAT_GRID.current, ...k.meters.flatMap(m => [...m.power, ...m.current]), c + 'teho', c + 'virta', c + 'jannite', `device_tracker.${k.car}_sijainti`];
+    const sig = ids.map(e => (hass.states[e] || {}).state).join('|');
+    if (first) this._load();
+    if (sig === this._sig) return;
+    this._sig = sig;
+    if (this._timer) return;
+    const wait = Math.max(0, 2000 - (Date.now() - (this._last || 0)));
+    this._timer = setTimeout(() => { this._timer = null; this._render(); }, wait);
+  }
+  async _load() {
+    const view = this._view, k = this._k;
+    if (view === 'nyt' || !this._hass) return;
+    const mid = new Date(); mid.setHours(0, 0, 0, 0);
+    const day = +mid, old = this._stats[view];
+    if (old && old.day === day && Date.now() - old.at < (old.data ? 290000 : 30000)) return;
+    const slot = this._stats[view] = { day, at: Date.now(), data: old && old.day === day ? old.data : null };
+    const prev = new Date(mid); prev.setDate(prev.getDate() - 1);
+    const hour = new Date(); hour.setMinutes(0, 0, 0);
+    const get = (period, a, b) => this._hass.callWS({ type: 'recorder/statistics_during_period', start_time: a.toISOString(), ...(b ? { end_time: b.toISOString() } : {}), statistic_ids: [KEHAT_GRID.energy, k.carEnergy, ...k.meters.flatMap(m => m.energy)], period, types: ['change'], units: { energy: 'kWh' } });
+    try {
+      if (view === 'eilen') slot.data = kehatSumStats(await get('hour', prev, mid), k);
+      else {
+        // Valmiit tunnit tuntitilastosta, kuluva tunti 5 minuutin tilastosta yhteen laskettuna.
+        const [h, m] = await Promise.all([+hour > day ? get('hour', mid, hour) : {}, get('5minute', hour)]);
+        const all = { ...h };
+        Object.keys(m).forEach(id => { all[id] = [...(all[id] || []).filter(r => +new Date(r.start) < +hour), { start: +hour, change: m[id].reduce((a, r) => a + (r.change || 0), 0) }]; });
+        slot.data = kehatSumStats(all, k);
+      }
+      slot.err = null;
+    } catch (err) { slot.err = 'Tilastojen haku ei onnistunut'; }
+    if (this._stats[view] === slot && this._view === view) this._render();
+  }
+  _render() {
+    if (!this._hass || !this._k) return;
+    this._last = Date.now();
+    const el = this._root.getElementById('c');
+    try {
+      const now = kehatNow(this._hass.states, this._k), s = this._stats[this._view];
+      const live = this._view === 'nyt', data = live ? now.power : s && s.data && s.data.rows ? s.data : null;
+      const note = live ? (Number.isFinite(data.total + data.rest) ? '' : 'Jokin mittari ei vastaa') : (s && s.err) || (data ? '' : s && s.data ? 'Ei tilastoja tältä ajalta' : 'Haetaan tilastoja…');
+      const f = this._root.activeElement && this._root.activeElement.dataset.v;
+      el.innerHTML = kehatRender(this._k, this._view, data, now.phases, note);
+      if (f) { const b = el.querySelector(`button[data-v="${f}"]`); if (b) b.focus(); }
+    } catch (err) { el.textContent = 'Sähkökehät-virhe: ' + err.message; }
+  }
+  connectedCallback() { clearInterval(this._clock); this._clock = setInterval(() => { this._load(); }, 60000); if (this._k) this._load(); }
+  disconnectedCallback() { clearInterval(this._clock); clearTimeout(this._timer); this._timer = null; }
+  getCardSize() { return 12; }
+  getGridOptions() { return { columns: 'full', rows: 'auto' }; }
+  static getStubConfig() { return { fuse: 25 }; }
+}
+
 if (!customElements.get('sahko-hud-card')) customElements.define('sahko-hud-card', SahkoHudCard);
+if (!customElements.get('sahko-kehat-card')) customElements.define('sahko-kehat-card', SahkoKehatCard);
 window.customCards = window.customCards || [];
 window.customCards.push({ type: 'sahko-hud-card', name: 'Sähkö HUD', description: 'Futuristinen sähkönäkymä: pörssihinta, teho, vaiheet, kustannukset ja auton lataus' });
+window.customCards.push({ type: 'sahko-kehat-card', name: 'Sähkökehät', description: 'Kulutus kohteittain sisäkkäisinä kehinä ja vaihevirrat kohteittain' });
 console.info(`%c SAHKO-HUD %c v${SAHKO_HUD_VERSION} `, 'color:#02080d;background:#2fd4ff', 'color:#2fd4ff;background:#02080d');
